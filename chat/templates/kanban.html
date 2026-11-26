@@ -71,6 +71,9 @@
   .note-rev-cleared { font-style: italic; color: #94a3b8; }
   .note-rev-restore { font-size: 10px; color: #4f46e5; background: none; border: none; padding: 0; margin-left: 6px; cursor: pointer; text-decoration: underline; }
   .note-rev-restore:disabled { color: #94a3b8; cursor: default; text-decoration: none; }
+  .note-rev ins { background: #dcfce7; color: #166534; text-decoration: none; border-radius: 2px; }
+  .note-rev del { background: #fee2e2; color: #991b1b; border-radius: 2px; }
+  .note-diff-toggle { font-size: 10px; color: #4f46e5; background: none; border: none; padding: 0; margin-bottom: 6px; cursor: pointer; text-decoration: underline; }
 
   /* Funnel stats */
   .funnel-bar { display: flex; align-items: center; gap: 0; padding: 10px 24px; background: #fff; border-bottom: 1px solid #e2e8f0; overflow-x: auto; }
@@ -361,6 +364,128 @@
     return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   }
 
+  // Word-level diff between two note bodies. Tokens are runs of non-space or runs
+  // of whitespace, so joining the 'eq' + 'ins' text gives the newer note exactly and
+  // its line breaks survive. All whitespace runs compare equal: otherwise the LCS
+  // can tie-break by matching a space instead of a word and mark unchanged words as
+  // edited. Common prefix/suffix are trimmed first (most edits append or tweak one
+  // spot), then an LCS table runs on the changed middle only. Returns
+  // [{type: 'eq'|'ins'|'del', text}] with adjacent same-type ops merged.
+  const DIFF_MAX_CELLS = 250000;
+  function diffWords(before, after) {
+    const a = before.match(/\s+|\S+/g) || [];
+    const b = after.match(/\s+|\S+/g) || [];
+    const same = (x, y) => x === y || (!x.trim() && !y.trim());
+    let pre = 0;
+    while (pre < a.length && pre < b.length && same(a[pre], b[pre])) pre++;
+    let suf = 0;
+    while (suf < a.length - pre && suf < b.length - pre && same(a[a.length - 1 - suf], b[b.length - 1 - suf])) suf++;
+    const am = a.slice(pre, a.length - suf);
+    const bm = b.slice(pre, b.length - suf);
+    const ops = [];
+    const push = (type, text) => {
+      if (!text) return;
+      const last = ops[ops.length - 1];
+      if (last && last.type === type) last.text += text;
+      else ops.push({ type, text });
+    };
+    push('eq', b.slice(0, pre).join(''));
+    if ((am.length + 1) * (bm.length + 1) > DIFF_MAX_CELLS) {
+      // Too large to align cheaply: show the changed middle as replaced wholesale.
+      push('del', am.join(''));
+      push('ins', bm.join(''));
+    } else {
+      const n = am.length, m = bm.length, w = m + 1;
+      const lcs = new Uint32Array((n + 1) * w);
+      for (let i = n - 1; i >= 0; i--)
+        for (let j = m - 1; j >= 0; j--)
+          lcs[i * w + j] = same(am[i], bm[j]) ? lcs[(i + 1) * w + j + 1] + 1
+            : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+      let i = 0, j = 0;
+      while (i < n || j < m) {
+        if (i < n && j < m && same(am[i], bm[j])) { push('eq', bm[j]); i++; j++; }
+        else if (j < m && (i === n || lcs[i * w + j + 1] >= lcs[(i + 1) * w + j])) { push('ins', bm[j]); j++; }
+        else { push('del', am[i]); i++; }
+      }
+    }
+    push('eq', b.slice(b.length - suf).join(''));
+    return ops;
+  }
+
+  // Whitespace-only inserts/deletes are re-spacing, not edits: show the new spacing
+  // as plain text and drop the old, so highlights mark word changes only.
+  function renderDiff(el, ops) {
+    for (const op of ops) {
+      if (op.type === 'eq' || !op.text.trim()) {
+        el.appendChild(document.createTextNode(op.type === 'del' ? '' : op.text));
+        continue;
+      }
+      const tag = document.createElement(op.type);
+      tag.textContent = op.text;
+      el.appendChild(tag);
+    }
+  }
+
+  // Last fetched history per job, so flipping between "changes" and "full text"
+  // re-renders without another request. Diff is the default view.
+  const noteHistoryCache = {};
+  const noteHistoryFullText = {};
+
+  function renderNoteHistory(jobId) {
+    const box = document.getElementById(`note-history-${jobId}`);
+    const history = noteHistoryCache[jobId] || [];
+    const fullText = !!noteHistoryFullText[jobId];
+    box.innerHTML = '';
+    if (!history.length) {
+      box.textContent = 'No earlier versions yet.';
+      return;
+    }
+    if (history.length > 1) {
+      const toggle = document.createElement('button');
+      toggle.className = 'note-diff-toggle';
+      toggle.textContent = fullText ? 'Show changes' : 'Show full text';
+      toggle.onclick = () => { noteHistoryFullText[jobId] = !fullText; renderNoteHistory(jobId); };
+      box.appendChild(toggle);
+    }
+    // Newest revision is always the current note: every change logs one.
+    const current = history[0].body;
+    const byId = Object.fromEntries(history.map(rev => [rev.id, rev]));
+    history.forEach((rev, idx) => {
+      const item = document.createElement('div');
+      item.className = 'note-rev';
+      const meta = document.createElement('div');
+      meta.className = 'note-rev-meta';
+      meta.textContent = formatRevTime(rev.created_at) + (rev.stage ? ` · ${COL_LABELS[rev.stage] || rev.stage}` : '');
+      if (rev.restored_from) {
+        const src = byId[rev.restored_from];
+        meta.textContent += src ? ` · restored from ${formatRevTime(src.created_at)}` : ' · restored';
+      }
+      if (rev.body !== current) {
+        const restore = document.createElement('button');
+        restore.className = 'note-rev-restore';
+        restore.textContent = 'Restore';
+        restore.onclick = () => restoreNote(jobId, rev.id, restore);
+        meta.appendChild(restore);
+      }
+      const body = document.createElement('div');
+      // Each revision is diffed against the one saved just before it (next in the
+      // newest-first list). The oldest revision, and the first note written after a
+      // clear, have nothing meaningful to compare against and show as plain text.
+      const prev = history[idx + 1];
+      if (!rev.body) {
+        body.className = 'note-rev-cleared';
+        body.textContent = '(note cleared)';
+      } else if (!fullText && prev && prev.body) {
+        body.className = 'note-rev-diff';
+        renderDiff(body, diffWords(prev.body, rev.body));
+      } else {
+        body.textContent = rev.body;
+      }
+      item.append(meta, body);
+      box.appendChild(item);
+    });
+  }
+
   async function loadNoteHistory(jobId) {
     const box = document.getElementById(`note-history-${jobId}`);
     box.textContent = 'Loading…';
@@ -368,41 +493,8 @@
       const r = await fetch(`/api/jobs/${jobId}/notes`);
       if (!r.ok) throw new Error('server error');
       const { history } = await r.json();
-      box.innerHTML = '';
-      if (!history.length) {
-        box.textContent = 'No earlier versions yet.';
-        return;
-      }
-      // Newest revision is always the current note: every change logs one.
-      const current = history[0].body;
-      const byId = Object.fromEntries(history.map(rev => [rev.id, rev]));
-      for (const rev of history) {
-        const item = document.createElement('div');
-        item.className = 'note-rev';
-        const meta = document.createElement('div');
-        meta.className = 'note-rev-meta';
-        meta.textContent = formatRevTime(rev.created_at) + (rev.stage ? ` · ${COL_LABELS[rev.stage] || rev.stage}` : '');
-        if (rev.restored_from) {
-          const src = byId[rev.restored_from];
-          meta.textContent += src ? ` · restored from ${formatRevTime(src.created_at)}` : ' · restored';
-        }
-        if (rev.body !== current) {
-          const restore = document.createElement('button');
-          restore.className = 'note-rev-restore';
-          restore.textContent = 'Restore';
-          restore.onclick = () => restoreNote(jobId, rev.id, restore);
-          meta.appendChild(restore);
-        }
-        const body = document.createElement('div');
-        if (rev.body) {
-          body.textContent = rev.body;
-        } else {
-          body.className = 'note-rev-cleared';
-          body.textContent = '(note cleared)';
-        }
-        item.append(meta, body);
-        box.appendChild(item);
-      }
+      noteHistoryCache[jobId] = history;
+      renderNoteHistory(jobId);
     } catch (_) {
       box.textContent = 'Could not load history.';
     }
